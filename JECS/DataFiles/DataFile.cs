@@ -1,6 +1,7 @@
 using JECS.Abstractions;
 using System;
 using System.IO;
+using System.Text;
 
 namespace JECS
 {
@@ -26,7 +27,7 @@ namespace JECS
                 if (defaultFileText == null)
                     File.Create(path).Close(); // create empty file on disk
                 else
-                    File.WriteAllText(path, defaultFileText);
+                    WriteAllTextSafely(path, defaultFileText);
             }
 
             this.ReloadAllData();
@@ -52,7 +53,7 @@ namespace JECS
         {
             lock (FileSystemReadWriteLock)
             {
-                File.WriteAllText(FilePath, text);
+                WriteAllTextSafely(FilePath, text);
                 LastKnownWriteTimeUTC = this.GetCurrentLastWriteTimeUTC();
             }
         }
@@ -83,5 +84,40 @@ namespace JECS
         private DateTime LastKnownWriteTimeUTC;
 
         #endregion
+
+
+        // Like File.WriteAllText, but a crash or power loss partway through can't leave the file corrupted.
+        // The text is written to a temporary file and fully flushed to disk. Then this temporary file becomes the real file via File.Move or File.Replace.
+        // We did actually run into this issue in production (https://github.com/MouseHatGames/Logic-World/issues/642) which is why I'm replacing our calls to File.WriteAllText with this function.
+        // Todo: this should be moved to juca, along with more generic functions to write more kinds of data safely, and async methods.
+        static void WriteAllTextSafely(string path, string text)
+        {
+            string tempPath = path + ".tmp";
+            var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(text);
+
+            using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+
+                // Call stream.Flush(flushToDisk: true) so we're absolutely certain the data has made it to disk, and isn't just in the OS's memory cache.
+                stream.Flush(flushToDisk: true);
+            }
+
+            try
+            {
+                if (File.Exists(path))
+                    File.Replace(tempPath, path, destinationBackupFileName: null);
+                else
+                    File.Move(tempPath, path);
+            }
+            catch (IOException)
+            {
+                // According to their docs, File.Replace and File.Move can fail sometimes. I'm not sure in what circumstances exactly, maybe when another program has the destination file open?
+                // If that happens, try using File.Copy as a fallback. This is still safer than writing the data directly, because the data in the temp file has already been flushed.
+                // File.Copy can also fail, if that happens, I guess we're fucked
+                File.Copy(tempPath, path, overwrite: true);
+                File.Delete(tempPath);
+            }
+        }
     }
 }
